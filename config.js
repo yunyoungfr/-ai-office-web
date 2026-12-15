@@ -8,6 +8,6 @@
  * 실제 키(RELAY_SHARED_KEY, SESSION_SECRET)는 서버(Render 환경변수)에만 둡니다.
  */
 window.AI_OFFICE_CONFIG = {
-  GOOGLE_CLIENT_ID: "YOUR_GOOGLE_CLIENT_ID.apps.googleusercontent.com",
-  RELAY_BASE_URL: "https://YOUR-RELAY.onrender.com",
+  GOOGLE_CLIENT_ID: "835053183139-2v5fbaf0074r28fmuf4kg5al8je35jp0.apps.googleusercontent.com",
+  RELAY_BASE_URL: "https://ai-office-relay-0yk7.onrender.com",
 };
