@@ -129,6 +129,9 @@
   }
 
   function readPrefs() {
+    // 이전 버전(sessionStorage)에 남아 있던 세션을 한 번 옮겨 옵니다.
+    // 업데이트 직후 이미 로그인해 둔 사파리/브라우저가 다시 로그인하지 않도록.
+    migrateLegacySession();
     // 로그인 유지: 세션 토큰·이메일을 localStorage에 두어 브라우저(사파리 포함)를
     // 닫았다 열어도 다시 로그인하지 않습니다. 로그아웃하거나 401 만료일 때만 지웁니다.
     state.session = readStore(STORE.session);
@@ -144,6 +147,20 @@
 
   function savePref(key, value) {
     writeStore(key, value);
+  }
+
+  function migrateLegacySession() {
+    try {
+      if (localStorage.getItem(STORE.session)) return;
+      const legacySession = sessionStorage.getItem(STORE.session);
+      if (!legacySession) return;
+      localStorage.setItem(STORE.session, legacySession);
+      localStorage.setItem(STORE.email, sessionStorage.getItem(STORE.email) || '');
+      sessionStorage.removeItem(STORE.session);
+      sessionStorage.removeItem(STORE.email);
+    } catch (error) {
+      /* 옮길 것이 없거나 저장소를 못 쓰는 환경 */
+    }
   }
 
   /* -------------------------------------------------------------------- API */
