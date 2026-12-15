@@ -1,8 +1,10 @@
 /*
  * AI 비서실 웹 대시보드
- * - Google 로그인 게이트 (GIS) → 세션 토큰은 sessionStorage에만 보관
+ * - Google 로그인 게이트 (GIS) → 세션 토큰·이메일은 localStorage 보관(서버 세션 30일)
  * - 탭 1: 비서실 지시 (25초 폴링, 표시 즉시 ack)
  * - 탭 2: 에이전트 채팅방 (28초 피드 동기화, 말풍선, 정리/되돌리기)
+ * - 기본 보내기 방식: 🤝 자동 회의(토론·분담) 4턴 — 피클 AI가 1차 분석·분담부터 맡습니다.
+ * - 새 답변이 동기화되면 브라우저 알림(Notification API, 권한 허용 시)
  * 비밀값 없음: 서버 주소와 공개 클라이언트 ID만 config.js에 있습니다.
  */
 (() => {
@@ -24,8 +26,10 @@
 
   const POLL_MS = { office: 25000, room: 28000 };
   const TURN_OPTIONS = [4, 6, 8];
-  const MEETING_RE = /^\[자동 회의\s+(\d+)\s*\/\s*(\d+)\]\s*([\s\S]*)$/;
+  const MEETING_RE = /^\[자동 회의\s+(\d+)\s*\/\s*(\d+)[^\]]*\]\s*([\s\S]*)$/;
   const NAME = { pickle: '피클 AI', duet: '클로드 듀엣' };
+  // 누가 확인하는 중인지: 피클은 5분 주기 자동 확인, 듀엣은 다음 확인을 기다립니다.
+  const WAITING = { pickle: '피클 AI 확인 중(5분 주기)', duet: '클로드 듀엣 확인 대기' };
 
   class ApiError extends Error {
     constructor(message, status) {
@@ -41,7 +45,7 @@
     session: '',
     email: '',
     tab: 'office',
-    mode: 'question',
+    mode: 'meeting',
     turns: 4,
     target: 'pickle',
     items: [],
@@ -50,6 +54,8 @@
     undo: { room: null },
     timer: null,
     syncing: false,
+    doneIds: new Set(),
+    baselined: false,
   };
 
   /* ------------------------------------------------------------------ utils */
@@ -78,38 +84,66 @@
   function parseMeeting(text) {
     const match = MEETING_RE.exec(text || '');
     if (!match) return null;
-    const rest = match[3] || '';
+    let rest = match[3] || '';
+    let quoted = '';
     const at = rest.indexOf('\n\n(직전 답변');
+    if (at >= 0) {
+      quoted = rest.slice(at).trim();
+      rest = rest.slice(0, at);
+      // 인용 뒤에 붙는 토론·분담 지시문은 화면에 보여줄 내용이 아니라 뗍니다.
+      const instruction = quoted.indexOf('\n\n직전 답변에서');
+      if (instruction >= 0) quoted = quoted.slice(0, instruction).trim();
+    }
     return {
       turn: Number(match[1]),
       max: Number(match[2]),
-      topic: (at >= 0 ? rest.slice(0, at) : rest).trim(),
-      quoted: at >= 0 ? rest.slice(at).trim() : '',
+      topic: rest.trim(),
+      quoted,
     };
   }
 
-  function readPrefs() {
+  /* ---------------------------------------------------------------- storage */
+  // localStorage: 브라우저(사파리 포함)를 닫았다 열어도 세션이 남습니다.
+  function readStore(key) {
     try {
-      state.session = sessionStorage.getItem(STORE.session) || '';
-      state.email = sessionStorage.getItem(STORE.email) || '';
-      state.tab = sessionStorage.getItem(STORE.tab) === 'room' ? 'room' : 'office';
-      state.mode = sessionStorage.getItem(STORE.mode) === 'meeting' ? 'meeting' : 'question';
-      const turns = Number(sessionStorage.getItem(STORE.turns));
-      state.turns = TURN_OPTIONS.includes(turns) ? turns : 4;
-      state.target = sessionStorage.getItem(STORE.target) === 'duet' ? 'duet' : 'pickle';
-      state.cutoff.office = sessionStorage.getItem(STORE.cutoff + 'office') || '';
-      state.cutoff.room = sessionStorage.getItem(STORE.cutoff + 'room') || '';
+      return localStorage.getItem(key) || '';
     } catch (error) {
-      /* sessionStorage를 못 쓰는 환경이면 기본값으로 동작합니다. */
+      return '';
     }
   }
 
-  function savePref(key, value) {
+  function writeStore(key, value) {
     try {
-      sessionStorage.setItem(key, String(value));
+      localStorage.setItem(key, String(value));
+    } catch (error) {
+      /* localStorage를 못 쓰는 환경이면 이번 실행에만 적용됩니다. */
+    }
+  }
+
+  function removeStore(key) {
+    try {
+      localStorage.removeItem(key);
     } catch (error) {
       /* 무시 */
     }
+  }
+
+  function readPrefs() {
+    // 로그인 유지: 세션 토큰·이메일을 localStorage에 두어 브라우저(사파리 포함)를
+    // 닫았다 열어도 다시 로그인하지 않습니다. 로그아웃하거나 401 만료일 때만 지웁니다.
+    state.session = readStore(STORE.session);
+    state.email = readStore(STORE.email);
+    state.tab = readStore(STORE.tab) === 'room' ? 'room' : 'office';
+    state.mode = readStore(STORE.mode) === 'question' ? 'question' : 'meeting';
+    const turns = Number(readStore(STORE.turns));
+    state.turns = TURN_OPTIONS.includes(turns) ? turns : 4;
+    state.target = readStore(STORE.target) === 'duet' ? 'duet' : 'pickle';
+    state.cutoff.office = readStore(STORE.cutoff + 'office');
+    state.cutoff.room = readStore(STORE.cutoff + 'room');
+  }
+
+  function savePref(key, value) {
+    writeStore(key, value);
   }
 
   /* -------------------------------------------------------------------- API */
@@ -230,16 +264,15 @@
     state.email = '';
     state.items = [];
     state.acked.clear();
-    try {
-      sessionStorage.removeItem(STORE.session);
-      sessionStorage.removeItem(STORE.email);
-    } catch (error) {
-      /* 무시 */
-    }
+    state.doneIds.clear();
+    state.baselined = false;
+    removeStore(STORE.session);
+    removeStore(STORE.email);
     el.appScreen.hidden = true;
     el.loginScreen.hidden = false;
     el.officeLog.textContent = '';
     el.roomLog.textContent = '';
+    updateWaitingStatus();
     if (window.google && window.google.accounts && window.google.accounts.id) {
       try {
         window.google.accounts.id.disableAutoSelect();
@@ -257,6 +290,7 @@
     try {
       const data = await api('/api/agent-chat/feed?limit=200');
       state.items = Array.isArray(data && data.items) ? data.items : [];
+      checkNewReplies();
       render();
       ackVisible();
     } catch (error) {
@@ -264,6 +298,19 @@
     } finally {
       state.syncing = false;
     }
+  }
+
+  // status가 done인 항목이 늘었으면 브라우저 알림을 띄웁니다.
+  function checkNewReplies() {
+    const done = state.items.filter((item) => item.status === 'done');
+    if (state.baselined) {
+      const fresh = done.filter((item) => !state.doneIds.has(item.id));
+      if (fresh.length) notifyNewReplies(fresh);
+    } else {
+      // 첫 동기화는 기준점만 잡습니다(이미 있는 답변으로 알림이 쏟아지지 않게).
+      state.baselined = true;
+    }
+    state.doneIds = new Set(done.map((item) => item.id));
   }
 
   async function ackVisible() {
@@ -309,6 +356,7 @@
     const stick = nearBottom();
     renderOffice();
     renderRoom();
+    updateWaitingStatus();
     el.roomUndo.disabled = state.undo.room === null;
     if (stick) requestAnimationFrame(() => scrollToBottom(el.main));
   }
@@ -359,7 +407,10 @@
         );
       } else {
         const pending = node('p', 'pending-line');
-        pending.append(node('span', 'pending-dot'), node('span', '', `${whoLabel(item.source)} 답변 대기 중…`));
+        pending.append(
+          node('span', 'pending-dot'),
+          node('span', '', `${WAITING[whoKind(item.source)]}…`)
+        );
         el.officeLog.append(pending);
       }
     });
@@ -421,6 +472,7 @@
             mine: false,
             kind: whoKind(item.source),
             who: whoLabel(item.source),
+            note: WAITING[whoKind(item.source)],
             typing: true,
           })
         );
@@ -428,7 +480,26 @@
     });
   }
 
-  function bubble({ mine, kind, who, text, time, typing = false }) {
+  // 지금 누구의 답변을 기다리는지 — 멈춘 것처럼 보이지 않게 상태를 늘 보여줍니다.
+  function updateWaitingStatus() {
+    if (!el.waiting) return;
+    const pending = state.items.filter((item) => item.status !== 'done');
+    if (!pending.length) {
+      el.waiting.hidden = true;
+      el.waiting.textContent = '';
+      el.waiting.removeAttribute('data-source');
+      return;
+    }
+    const item = pending[pending.length - 1];
+    const kind = whoKind(item.source);
+    const meeting = parseMeeting(item.message);
+    const prefix = meeting ? `회의 ${meeting.turn}/${meeting.max} · ` : '';
+    el.waiting.textContent = `⏳ ${prefix}${WAITING[kind]}`;
+    el.waiting.dataset.source = kind;
+    el.waiting.hidden = false;
+  }
+
+  function bubble({ mine, kind, who, text, time, note, typing = false }) {
     const row = node('div', `msg ${mine ? 'me' : 'them'}${!mine && kind ? ` ${kind}` : ''}`);
     if (!mine) {
       row.append(node('span', `avatar ${kind || ''}`, kind === 'pickle' ? '피' : '듀'));
@@ -444,6 +515,7 @@
     }
     body.append(box);
     if (time) body.append(node('span', 'bubble-time', time));
+    else if (note) body.append(node('span', 'bubble-time', note));
     row.append(body);
     return row;
   }
@@ -508,7 +580,7 @@
     el.targetSelect.hidden = meeting;
     el.meetingNote.hidden = !meeting;
     el.composerHint.textContent = meeting
-      ? `클로드 듀엣이 시작해 피클 AI와 ${state.turns}턴 동안 번갈아 답합니다.`
+      ? '지시를 보내면 피클 AI와 클로드 듀엣이 서로 토론하고 역할을 분담해 처리합니다.'
       : '1회 질문은 선택한 AI가 한 번 답합니다.';
   }
 
@@ -555,7 +627,7 @@
       if (state.mode === 'meeting' && state.tab === 'office') setTab('room');
       await syncFeed({ quiet: true });
       schedulePoll(3000);
-      toast(state.mode === 'meeting' ? `${state.turns}턴 회의를 시작했습니다.` : '지시를 보냈습니다.');
+      toast(state.mode === 'meeting' ? `${state.turns}턴 회의를 시작했습니다. 피클 AI가 먼저 분석합니다.` : '지시를 보냈습니다.');
     } catch (error) {
       toast(error.message, true);
     } finally {
@@ -584,13 +656,87 @@
     if (state.cutoff.room) savePref(STORE.cutoff + 'room', state.cutoff.room);
     else {
       try {
-        sessionStorage.removeItem(STORE.cutoff + 'room');
+        removeStore(STORE.cutoff + 'room');
       } catch (error) {
         /* 무시 */
       }
     }
     render();
     toast('정리하기 전으로 되돌렸습니다.');
+  }
+
+  /* ----------------------------------------------------------- 알림(Notification) */
+  function notificationsSupported() {
+    return typeof window.Notification === 'function';
+  }
+
+  function updateNotifyButton() {
+    if (!el.notify) return;
+    if (!notificationsSupported()) {
+      el.notify.hidden = true;
+      return;
+    }
+    el.notify.hidden = false;
+    const permission = window.Notification.permission;
+    if (permission === 'granted') {
+      el.notify.textContent = '🔔 알림 켜짐';
+      el.notify.classList.add('is-on');
+    } else if (permission === 'denied') {
+      el.notify.textContent = '🔕 알림 차단됨';
+      el.notify.classList.remove('is-on');
+    } else {
+      el.notify.textContent = '🔔 알림 켜기';
+      el.notify.classList.remove('is-on');
+    }
+  }
+
+  async function enableNotifications() {
+    if (!notificationsSupported()) {
+      toast('이 브라우저는 알림을 지원하지 않습니다.', true);
+      return;
+    }
+    if (window.Notification.permission === 'granted') {
+      toast('새 답변이 오면 알림으로 알려 드립니다.');
+      updateNotifyButton();
+      return;
+    }
+    if (window.Notification.permission === 'denied') {
+      toast('브라우저 설정에서 이 사이트의 알림을 허용해 주세요.', true);
+      return;
+    }
+    try {
+      const permission = await new Promise((resolve) => {
+        const maybePromise = window.Notification.requestPermission(resolve);
+        if (maybePromise && typeof maybePromise.then === 'function') maybePromise.then(resolve);
+      });
+      updateNotifyButton();
+      toast(
+        permission === 'granted'
+          ? '새 답변이 동기화되면 알림으로 알려 드립니다.'
+          : '알림 권한이 허용되지 않았습니다.'
+      );
+    } catch (error) {
+      toast('알림을 켜지 못했습니다.', true);
+    }
+  }
+
+  function notifyNewReplies(fresh) {
+    if (!notificationsSupported() || window.Notification.permission !== 'granted') return;
+    const latest = fresh[fresh.length - 1];
+    const text = String(latest.reply || '').replace(/\s+/g, ' ').slice(0, 120);
+    const extra = fresh.length > 1 ? ` · 새 답변 ${fresh.length}건` : '';
+    try {
+      const note = new window.Notification(`${whoLabel(latest.source)} 답변이 도착했습니다${extra}`, {
+        body: text || '새 답변이 도착했습니다.',
+        tag: `aio-${latest.id}`,
+      });
+      note.onclick = () => {
+        window.focus();
+        note.close();
+      };
+    } catch (error) {
+      /* 알림 생성 실패는 답변 표시에 영향을 주지 않습니다. */
+    }
   }
 
   /* ----------------------------------------------------------------- toast */
@@ -631,6 +777,8 @@
     el.composerHint = $('composer-hint');
     el.roomClear = $('room-clear');
     el.roomUndo = $('room-undo');
+    el.waiting = $('waiting');
+    el.notify = $('notify');
     el.toast = $('toast');
     el.composer = $('composer');
   }
@@ -661,6 +809,7 @@
 
     el.roomClear.addEventListener('click', clearRoom);
     el.roomUndo.addEventListener('click', undoRoom);
+    if (el.notify) el.notify.addEventListener('click', enableNotifications);
 
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState !== 'visible' || !state.session) return;
@@ -675,6 +824,7 @@
     readPrefs();
     bindEvents();
     applyUiState();
+    updateNotifyButton();
     if (window.matchMedia('(max-width: 480px)').matches) {
       el.message.placeholder = '지시를 입력하세요';
     }
